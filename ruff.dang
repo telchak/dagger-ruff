@@ -1,0 +1,612 @@
+"""
+Lint and format Python projects in a workspace with Ruff.
+
+https://docs.astral.sh/ruff
+"""
+type Ruff {
+  """
+  The base image to use.
+  """
+  baseImageAddress: String!
+
+  """
+  The Ruff version to run. Empty honours each project's required-version.
+  """
+  version: String!
+
+  """
+  Environment variables for Ruff, as KEY=VALUE.
+  """
+  environment: [String!]!
+
+  new(
+    """
+    Container image with uv, which installs Ruff.
+    """
+    baseImageAddress: String! = "astral/uv:python3.13-alpine",
+    """
+    Ruff version, e.g. "0.16.10". Empty runs the version the project's own
+    required-version asks for, else the latest release.
+    """
+    version: String! = "",
+    """
+    Environment variables for Ruff, as KEY=VALUE.
+    """
+    environment: [String!]! = [],
+  ) {
+    self.baseImageAddress = baseImageAddress
+    self.version = version
+    self.environment = environment
+    self
+  }
+
+  """
+  Ruff projects at or below the working directory, keyed by config root.
+  """
+  projects(ws: Workspace!): RuffProjects! {
+    # One scan of the whole workspace serves discovery, the exclude pruning
+    # and every project's list of nested projects, so none of them depends on
+    # where dagger runs.
+    let roots = sorted(configRoots(ws, ".").uniq)
+    let projects = roots.filter { root => excluded(ws, roots, root) == false }
+    let cwd = cwdPath(ws)
+    let below = projects.filter { project => isBelow(project, cwd) }
+    # Inside a project's subdirectory (or a directory it excludes), the
+    # enclosing project is selected too.
+    let empty: [String!]! = []
+    let enclosing = if (below.any { project => project == cwd }) {
+      empty
+    } else {
+      let found = deepest(
+        projects.filter { project => project != cwd and isBelow(cwd, project) },
+      )
+      if (found == null) { empty } else { [found ?? "."] }
+    }
+    RuffProjects(paths: sorted(enclosing + below), roots: roots, tool: self)
+  }
+
+  """
+  Directories Ruff never enters unless told to: its default exclude list.
+  Discovery skips them too, so a config vendored in a virtualenv or a
+  node_modules tree is no project.
+  """
+  let defaultExcludes: [String!]! {
+    [
+      ".bzr",
+      ".direnv",
+      ".eggs",
+      ".git",
+      ".git-rewrite",
+      ".hg",
+      ".ipynb_checkpoints",
+      ".mypy_cache",
+      ".nox",
+      ".pants.d",
+      ".pyenv",
+      ".pytest_cache",
+      ".pytype",
+      ".ruff_cache",
+      ".svn",
+      ".tox",
+      ".venv",
+      ".vscode",
+      "__pypackages__",
+      "_build",
+      "buck-out",
+      "dist",
+      "node_modules",
+      "site-packages",
+      "venv",
+    ]
+  }
+
+  """
+  Workspace-root-relative directories holding a Ruff config at or below
+  start, plus the nearest enclosing one when start holds none. A config is a
+  ruff.toml, a .ruff.toml, or a pyproject.toml with a [tool.ruff] table: a
+  pyproject.toml without one configures nothing for Ruff.
+  """
+  let configRoots(ws: Workspace!, start: String!): [String!]! {
+    ws
+      .findRoots(
+        markers: ["ruff.toml", ".ruff.toml", "pyproject.toml"],
+        start: absolutePath(start),
+        exclude: defaultExcludes.map { dir => "**/" + dir },
+      )
+      .map { dir => workspaceRootPath(ws, dir) }
+      .filter { dir => settings(ws, dir) != null }
+  }
+
+  """
+  The Ruff settings text of the config in dir, or null when dir holds none.
+  Ruff reads .ruff.toml first, then ruff.toml, then pyproject.toml. For a
+  ruff.toml this is the text before its first table; for a pyproject.toml,
+  the [tool.ruff] table itself.
+  """
+  let settings(ws: Workspace!, dir: String!): String {
+    let prefix = if (dir == ".") { "" } else { dir + "/" }
+    if (hasFile(ws, prefix + ".ruff.toml")) {
+      topLevel(ws.file("/" + prefix + ".ruff.toml").contents)
+    } else if (hasFile(ws, prefix + "ruff.toml")) {
+      topLevel(ws.file("/" + prefix + "ruff.toml").contents)
+    } else if (hasFile(ws, prefix + "pyproject.toml")) {
+      let tables = tablesOf(ws.file("/" + prefix + "pyproject.toml").contents)
+      if (tables.any { t => t.hasPrefix("tool.ruff]") or t.hasPrefix("tool.ruff.") }) {
+        tables
+          .filter { t => t.hasPrefix("tool.ruff]") }
+          .map { t => t.trimPrefix("tool.ruff]") }
+          .join("\n")
+      } else {
+        null
+      }
+    } else {
+      null
+    }
+  }
+
+  """
+  A TOML document split at its table headers. Each element but the first
+  starts with a header's name, without its opening bracket.
+  """
+  let tablesOf(text: String!): [String!]! {
+    ("\n" + text).split("\n[")
+  }
+
+  """
+  The keys of a TOML document that sit before its first table.
+  """
+  let topLevel(text: String!): String! {
+    let tables = tablesOf(text)
+    tables.dropLast(tables.length - 1).join("")
+  }
+
+  """
+  The string patterns of the exclude and extend-exclude settings in the
+  config in dir. Patterns built any other way are not seen.
+  """
+  let excludePatterns(ws: Workspace!, dir: String!): [String!]! {
+    let text = settings(ws, dir) ?? ""
+    let empty: [String!]! = []
+    text
+      .matchAll(`(?m)^\s*(?:extend-)?exclude\s*=\s*\[([^\]]*)\]`)
+      .reduce(empty) { acc, array =>
+        acc + array.captures.join("").matchAll(`'([^']*)'|"([^"]*)"`).map { literal =>
+          literal.captures.join("")
+        }
+      }
+  }
+
+  """
+  The required-version of the config in dir, or empty.
+  """
+  let requiredVersion(ws: Workspace!, dir: String!): String! {
+    let text = settings(ws, dir) ?? ""
+    text
+      .matchAll(`(?m)^\s*required-version\s*=\s*["']([^"']+)["']`)
+      .map { m => m.captures.join("") }
+      .takeLast(1)
+      .join("")
+      .trimSpace
+  }
+
+  """
+  Whether the config of a discovered project above root excludes it. Ruff
+  never descends into an excluded directory, so a config inside one is not a
+  project.
+  """
+  let excluded(ws: Workspace!, roots: [String!]!, root: String!): Boolean! {
+    let parent = parentRoot(roots, root)
+    if (parent == null) {
+      false
+    } else {
+      let dir = parent ?? "."
+      excluded(ws, roots, dir) or matches(excludePatterns(ws, dir), relativePath(root, dir))
+    }
+  }
+
+  """
+  The nearest config root strictly above root, or null.
+  """
+  let parentRoot(roots: [String!]!, root: String!): String {
+    deepest(roots.filter { dir => dir != root and isBelow(root, dir) })
+  }
+
+  """
+  Whether a Ruff exclude pattern covers the dir-relative directory rel. A
+  pattern without a slash matches any one path segment, like ".mypy_cache";
+  one with a slash matches from the config's directory, like "tests/data".
+  """
+  let matches(patterns: [String!]!, rel: String!): Boolean! {
+    let segments = rel.split("/")
+    let empty: [String!]! = []
+    let prefixes = segments.reduce(empty) { acc, segment =>
+      acc + [if (acc.length == 0) { segment } else { acc.takeLast(1).join("") + "/" + segment }]
+    }
+    patterns.any { pattern =>
+      let glob = pattern.trimPrefix("./").trimSuffix("/")
+      let re = globRegex(glob)
+      if (glob.contains("/")) {
+        prefixes.any { p => p.containsMatch(`${re}`) }
+      } else {
+        segments.any { s => s.containsMatch(`${re}`) }
+      }
+    }
+  }
+
+  """
+  A regular expression for a Ruff exclude glob.
+  """
+  let globRegex(glob: String!): String! {
+    let body = glob
+      .rewriteMatches(`\*\*/|/\*\*$|\*\*|\*|\?|\{|\}|,|[.+^$()|\[\]\\]`) { match =>
+        let s = match.string
+        if (s == "**/") {
+          "(?:.*/)?"
+        } else if (s == "/**") {
+          "(?:/.*)?"
+        } else if (s == "**") {
+          ".*"
+        } else if (s == "*") {
+          "[^/]*"
+        } else if (s == "?") {
+          "[^/]"
+        } else if (s == "{") {
+          "(?:"
+        } else if (s == "}") {
+          ")"
+        } else if (s == ",") {
+          "|"
+        } else {
+          "\\" + s
+        }
+      }
+    "^" + body + "$"
+  }
+
+  let hasFile(ws: Workspace!, file: String!): Boolean! {
+    ws.glob(file).length > 0
+  }
+
+  let project(path: String!, roots: [String!]!): RuffProject! {
+    RuffProject(path: path, roots: roots, tool: self)
+  }
+
+  """
+  Workspace-root-relative path of the caller's location.
+  """
+  let cwdPath(ws: Workspace!): String! {
+    workspaceRootPath(ws, ".")
+  }
+
+  """
+  Resolve a path relative to the caller's location, as findRoots returns
+  them, into a workspace-root-relative one, collapsing any leading "..".
+  """
+  let workspaceRootPath(ws: Workspace!, cwdRelPath: String!): String! {
+    let segments = cwdRelPath.split("/").filter { s => s != "" and s != "." }
+    let up = segments.filter { s => s == ".." }.length
+    let down = segments.filter { s => s != ".." }
+    let resolved = ws.cwd.split("/").filter { s => s != "" }.dropLast(up) + down
+    if (resolved.length == 0) { "." } else { resolved.join("/") }
+  }
+
+  """
+  Where a workspace-root-relative path is mounted in the Ruff container.
+  """
+  let containerPath(path: String!): String! {
+    if (path == ".") { "/src" } else { "/src/" + path }
+  }
+
+  """
+  The workspace-absolute spelling of a workspace-root-relative path.
+  """
+  let absolutePath(path: String!): String! {
+    if (path == ".") { "/" } else { "/" + path }
+  }
+
+  """
+  Whether path is dir or below it.
+  """
+  let isBelow(path: String!, dir: String!): Boolean! {
+    dir == "." or path == dir or path.hasPrefix(dir + "/")
+  }
+
+  """
+  path relative to dir, which holds it.
+  """
+  let relativePath(path: String!, dir: String!): String! {
+    if (path == dir) { "." } else if (dir == ".") { path } else {
+      path.trimPrefix(dir + "/")
+    }
+  }
+
+  let depth(dir: String!): Int! {
+    if (dir == ".") { 0 } else { dir.split("/").length }
+  }
+
+  """
+  The deepest of the given directories.
+  """
+  let deepest(dirs: [String!]!): String {
+    let none: String = null
+    dirs.reduce(none) { best, dir =>
+      if (best == null) { dir } else if (depth(dir) > depth(best ?? ".")) { dir } else { best }
+    }
+  }
+
+  let sorted(items: [String!]!): [String!]! {
+    let empty: [String!]! = []
+    items.reduce(empty) { acc, item =>
+      acc.takeWhile { x => x <= item } + [item] + acc.dropWhile { x => x <= item }
+    }
+  }
+}
+
+# Keep all Dang types in one source file until Dagger can convert Workspace
+# arguments for installed multi-file Dang modules. See dagger/dagger#13476.
+
+"""
+Ruff projects in a workspace, keyed by config root.
+"""
+type RuffProjects @collection {
+  """
+  Project root paths.
+  """
+  paths: [String!]! @keys
+
+  """
+  Every Ruff config root in the workspace, projects or not.
+  """
+  let roots: [String!]!
+
+  let tool: Ruff!
+
+  """
+  The Ruff project rooted at path.
+  """
+  project(path: String!): RuffProject! @get {
+    tool.project(path, roots)
+  }
+
+  """
+  Lint the selected projects.
+  """
+  lint(ws: Workspace!): Void @check {
+    # A selection over a list evaluates its elements concurrently, so every
+    # project is linted in parallel and every failure is reported.
+    let failures = paths.map { p => project(p) }.{{path, failure: lintFailure(ws)}}
+      .filter { result => result.failure != null }
+    if (failures.length > 0) {
+      raise "Ruff lint failed in " + toString(failures.length) + " of " + toString(paths.length)
+        + " projects:\n" + failures.map { result =>
+        "- " + result.path + ": " + (result.failure ?? "")
+      }.join("\n")
+    }
+    null
+  }
+
+  """
+  Check the formatting of the selected projects.
+  """
+  formatCheck(ws: Workspace!): Void @check {
+    let failures = paths.map { p => project(p) }.{{path, failure: formatFailure(ws)}}
+      .filter { result => result.failure != null }
+    if (failures.length > 0) {
+      raise "Ruff format check failed in " + toString(failures.length) + " of "
+        + toString(paths.length) + " projects:\n" + failures.map { result =>
+        "- " + result.path + ": " + (result.failure ?? "")
+      }.join("\n")
+    }
+    null
+  }
+}
+
+"""
+A Ruff project rooted at the directory holding its config.
+"""
+type RuffProject {
+  """
+  Project root, relative to the workspace root.
+  """
+  path: String!
+
+  """
+  Every Ruff config root in the workspace.
+  """
+  let roots: [String!]!
+
+  let tool: Ruff!
+
+  """
+  Lint this project with ruff check.
+  """
+  lint(ws: Workspace!): Void @check {
+    let failure = lintFailure(ws)
+    if (failure != null) {
+      raise path + ": " + (failure ?? "")
+    }
+    null
+  }
+
+  """
+  Check this project's formatting with ruff format --check.
+  """
+  formatCheck(ws: Workspace!): Void @check {
+    let failure = formatFailure(ws)
+    if (failure != null) {
+      raise path + ": " + (failure ?? "")
+    }
+    null
+  }
+
+  """
+  Fix linting issues in this project with ruff check --fix. Problems Ruff
+  cannot fix are left for lint to report.
+  """
+  fix(ws: Workspace!): Changeset! {
+    let ready = runtime(ws)
+    let fixed = ready.withExec(ruff(["check", "--fix", "."]), expect: ReturnType.ANY)
+    # Ruff exits 1 when problems it cannot fix remain, and 2 when it could not
+    # run at all.
+    if (fixed.exitCode > 1) {
+      raise path + ": " + (stepFailure("ruff check --fix failed", fixed, 30) ?? "")
+    }
+    changes(ws, ready, fixed)
+  }
+
+  """
+  Format this project with ruff format.
+  """
+  format(ws: Workspace!): Changeset! {
+    let ready = runtime(ws)
+    let formatted = ready.withExec(ruff(["format", "."]), expect: ReturnType.ANY)
+    if (formatted.exitCode > 0) {
+      raise path + ": " + (stepFailure("ruff format failed", formatted, 30) ?? "")
+    }
+    changes(ws, ready, formatted)
+  }
+
+  """
+  What a run changed in this project, as a changeset rooted at the caller's
+  location.
+  """
+  let changes(ws: Workspace!, before: Container!, after: Container!): Changeset! {
+    # The CLI applies a changeset from the caller's location, so root it
+    # there. A project enclosing the caller contributes only the part below
+    # it, which is all a changeset rooted there can hold.
+    let cwd = tool.cwdPath(ws)
+    let scope = if (tool.isBelow(path, cwd)) { path } else { cwd }
+    let at = tool.relativePath(scope, cwd)
+    let changed = directory.withDirectory(at, after.directory(tool.containerPath(scope)))
+    let original = directory.withDirectory(at, before.directory(tool.containerPath(scope)))
+    changed.changes(original)
+  }
+
+  """
+  Why linting this project failed, or null when it passes.
+  """
+  let lintFailure(ws: Workspace!): String {
+    stepFailure(
+      "ruff check failed",
+      runtime(ws).withExec(ruff(["check", "."]), expect: ReturnType.ANY),
+      30,
+    )
+  }
+
+  """
+  Why checking this project's formatting failed, or null when it passes.
+  """
+  let formatFailure(ws: Workspace!): String {
+    stepFailure(
+      "ruff format --check failed",
+      runtime(ws).withExec(ruff(["format", "--check", "."]), expect: ReturnType.ANY),
+      30,
+    )
+  }
+
+  """
+  A failure message for an exec that ran with any exit code, or null when it
+  succeeded: the step, its exit code and the last lines of its output.
+  """
+  let stepFailure(step: String!, ran: Container!, lines: Int!): String {
+    let code = ran.exitCode
+    if (code == 0) {
+      null
+    } else if (code == 127) {
+      # The Ruff runner explains itself when the image has no uv.
+      ran.stderr.trimSpace
+    } else {
+      let output = (ran.stderr + "\n" + ran.stdout).trimSpace.split("\n").takeLast(lines).join("\n")
+      let tail = if (output == "") { "" } else { ":\n" + output }
+      step + " (exit " + toString(code) + ")" + tail
+    }
+  }
+
+  """
+  A Ruff command for this project. Nested projects are checked on their own,
+  with their own config, so they are excluded here.
+  """
+  let ruff(args: [String!]!): [String!]! {
+    let nested = roots
+      .filter { dir => dir != path and tool.isBelow(dir, path) }
+      .map { dir => tool.relativePath(dir, path) }
+    let empty: [String!]! = []
+    let excludes = nested.reduce(empty) { acc, dir => acc + ["--extend-exclude", dir] }
+    ["dagger-ruff"] + args + excludes
+  }
+
+  """
+  The Ruff requirement to install: the version setting, else the project's
+  required-version, else the latest release.
+  """
+  let requirement(ws: Workspace!): String! {
+    let pinned = tool.requiredVersion(ws, path)
+    if (tool.version != "") {
+      "ruff==" + tool.version
+    } else if (pinned == "") {
+      "ruff"
+    } else if (pinned.containsMatch(`^[0-9]`)) {
+      # A bare version means exactly that version, as in Ruff itself.
+      "ruff==" + pinned
+    } else {
+      "ruff" + pinned
+    }
+  }
+
+  """
+  Runs Ruff through uv, which installs the requested version into its cache,
+  and says how to fix it when the image has no uv.
+  """
+  let runner: String! {
+    ```
+    #!/bin/sh
+    if ! command -v uv >/dev/null 2>&1; then
+      echo "uv is not installed in the base image: set baseImageAddress to an image with uv, such as astral/uv:python3.13-alpine" >&2
+      exit 127
+    fi
+    echo "+ ruff $* ($RUFF_REQUIREMENT)" >&2
+    exec uv tool run --quiet --from "$RUFF_REQUIREMENT" ruff "$@"
+    ```
+  }
+
+  """
+  The base image, with uv's cache on a volume so each Ruff version is
+  downloaded once.
+  """
+  let base: Container! {
+    container
+      .from(tool.baseImageAddress)
+      .withMountedCache("/root/.cache/uv", cacheVolume("uv-cache"))
+      .withEnvVariable("UV_CACHE_DIR", "/root/.cache/uv")
+      # The cache volume is another filesystem, where uv cannot hard-link.
+      .withEnvVariable("UV_LINK_MODE", "copy")
+      # One line per finding, path first, so the end of the output that a
+      # failure message quotes still says where. Set before the environment
+      # setting, which can override it.
+      .withEnvVariable("RUFF_OUTPUT_FORMAT", "concise")
+  }
+
+  """
+  Container ready to run Ruff in this project. The whole workspace is
+  mounted, so a config that extends another one outside the project still
+  resolves.
+  """
+  let runtime(ws: Workspace!): Container! {
+    let source = base.withDirectory(
+      "/src",
+      ws.directory("/", exclude: ["**/.git", "**/.venv", "**/node_modules"], gitignore: true),
+    )
+    let configured = tool.environment.reduce(source) { acc, pair =>
+      let key = pair.replaceMatches(`(?s)=.*$`, with: "")
+      acc.withEnvVariable(key, pair.trimPrefix(key + "="))
+    }
+    # Plain output, so reports read cleanly in error messages, and no cache
+    # directory left in the project for fix and format to return.
+    configured
+      .withEnvVariable("NO_COLOR", "1")
+      .withEnvVariable("RUFF_NO_CACHE", "true")
+      .withEnvVariable("RUFF_REQUIREMENT", requirement(ws))
+      .withNewFile("/usr/local/bin/dagger-ruff", runner, permissions: 493)
+      .withWorkdir(tool.containerPath(path))
+  }
+}

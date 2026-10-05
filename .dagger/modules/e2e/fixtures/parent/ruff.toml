@@ -1,0 +1,4 @@
+extend-exclude = ["excluded"]
+
+[lint]
+select = ["F"]

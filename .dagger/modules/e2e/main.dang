@@ -1,0 +1,319 @@
+"""
+End-to-end checks for the ruff toolchain.
+
+The fixtures under `.dagger/modules/e2e/fixtures/` are Ruff projects: one
+clean, one failing, one unformatted (configured in pyproject.toml), one
+configured in .ruff.toml, one pinning its Ruff version, and one enclosing a
+nested project and a directory it excludes. Some fail on purpose, so the
+checks here select them explicitly rather than running the whole collection.
+"""
+type E2e {
+  """
+  The git repository to lint as an end-to-end smoke test.
+  """
+  repo: String! = "https://github.com/dagger/pytest"
+
+  let fixtures: String! = ".dagger/modules/e2e/fixtures"
+
+  let assert(condition: Boolean!, message: String!): Void {
+    if (condition == false) { raise message }
+    null
+  }
+
+  """
+  Run a check, raising its failure. A check called through a dependency comes
+  back as a Check that has not run.
+  """
+  let run(check: Check!): Void {
+    # Check.error is not null for a passing check when read from Dang, so ask
+    # pass first and read the message only on failure.
+    if (check.pass == false) {
+      raise check.error.message ?? "check failed"
+    }
+    null
+  }
+
+  """
+  The error a check fails with, or "unexpected success".
+  """
+  let failure(check: Check!): String! {
+    {
+      run(check)
+      "unexpected success"
+    } rescue {
+      err: Error => err.message
+    }
+  }
+
+  let same(got: [String!]!, want: [String!]!): Boolean! {
+    got.join("\n") == want.join("\n")
+  }
+
+  let fixture(name: String!): String! {
+    fixtures + "/" + name
+  }
+
+  """
+  Run the ruff toolchain against a real-world repository.
+
+  This pulls the pytest toolchain's repo, whose pytest_otel package carries a
+  [tool.ruff] table, exposes it as a Workspace, formats it, and checks that
+  the formatted result passes the format check.
+  """
+  checkPytestRepo: Void @check {
+    let ws = git(repo).head.tree.asWorkspace
+    let projects = ruff.projects(ws)
+    assert(same(projects.keys, ["pytest_otel"]), "pytest projects: " + projects.keys.join(", "))
+    let lint = failure(projects.batch.lint(ws))
+    assert(
+      lint == "unexpected success" or lint.contains("ruff check failed (exit 1)"),
+      "linting pytest_otel did not run to a verdict: " + lint,
+    )
+    let result = projects.get(key: "pytest_otel").format(ws).after.asWorkspace
+    run(ruff.projects(result).batch.formatCheck(result))
+  }
+
+  """
+  Discovery finds every config root, workspace-root-relative and sorted, from
+  any working directory.
+  """
+  discoveryCheck(ws: Workspace!): Void @check {
+    let root = ws.withWorkdir(".")
+    let all = ruff.projects(root).keys
+    # parent/excluded holds a config too, but parent's extend-exclude covers
+    # it; no-ruff holds a pyproject.toml without a [tool.ruff] table.
+    let expected = [
+      fixture("clean"),
+      fixture("dotted"),
+      fixture("failing"),
+      fixture("parent"),
+      fixture("parent/nested"),
+      fixture("pinned"),
+      fixture("unformatted"),
+    ]
+    assert(same(all, expected), "unexpected projects: " + all.join(", "))
+
+    # A project root sees itself and what is below it, not its enclosing one.
+    let parent = ruff.projects(root.withWorkdir(fixture("parent"))).keys
+    assert(
+      same(parent, [fixture("parent"), fixture("parent/nested")]),
+      "discovery from a project root: " + parent.join(", "),
+    )
+    let nested = ruff.projects(root.withWorkdir(fixture("parent/nested"))).keys
+    assert(same(nested, [fixture("parent/nested")]), "discovery from a nested root: " + nested.join(", "))
+
+    # Inside a project's subdirectory, the enclosing project is the only one
+    # visible, and a bare batch lints exactly it.
+    let lib = root.withWorkdir(fixture("parent/lib"))
+    let inside = ruff.projects(lib).keys
+    assert(same(inside, [fixture("parent")]), "discovery inside a project: " + inside.join(", "))
+    run(ruff.projects(lib).batch.lint(lib))
+
+    # Inside a directory the parent excludes, which holds a config of its own,
+    # that config is no project, and the enclosing parent is selected.
+    let excluded = root.withWorkdir(fixture("parent/excluded"))
+    let excludedHere = ruff.projects(excluded).keys
+    assert(
+      same(excludedHere, [fixture("parent")]),
+      "discovery inside an excluded directory: " + excludedHere.join(", "),
+    )
+    run(ruff.projects(excluded).batch.lint(excluded))
+
+    # Configs Ruff never reaches, in a virtualenv or node_modules, are not
+    # projects.
+    let vendored = directory
+      .withNewFile("app/ruff.toml", "line-length = 100\n")
+      .withNewFile("app/.venv/lib/dep/ruff.toml", "line-length = 100\n")
+      .withNewFile("app/node_modules/tool/pyproject.toml", "[tool.ruff]\nline-length = 100\n")
+      .withNewFile("site-packages/pkg/.ruff.toml", "line-length = 100\n")
+      .asWorkspace
+    let apps = ruff.projects(vendored).keys
+    assert(same(apps, ["app"]), "discovery entered an excluded tree: " + apps.join(", "))
+    null
+  }
+
+  """
+  get returns items by key, and a subset holds only its keys.
+  """
+  collectionCheck(ws: Workspace!): Void @check {
+    let projects = ruff.projects(ws.withWorkdir("."))
+    assert(projects.get(key: fixture("clean")).path == fixture("clean"), "get returned the wrong project")
+
+    let subset = projects.subset(keys: [fixture("parent"), fixture("clean")])
+    # A subset keeps the collection's order, whatever order it was asked in.
+    assert(same(subset.keys, [fixture("clean"), fixture("parent")]), "subset keys: " + subset.keys.join(", "))
+    let outside = {
+      subset.get(key: fixture("failing")).path
+    } rescue {
+      err: Error => "rejected: " + err.message
+    }
+    assert(outside.hasPrefix("rejected: "), "get found a key outside the subset")
+    null
+  }
+
+  """
+  A subset batch lints only its keys: the clean projects pass even though
+  failing ones are in the collection.
+  """
+  batchCheck(ws: Workspace!): Void @check {
+    let projects = ruff.projects(ws.withWorkdir("."))
+    let clean = projects.subset(keys: [fixture("clean"), fixture("dotted"), fixture("parent")])
+    run(clean.batch.lint(ws))
+    run(clean.batch.formatCheck(ws))
+    null
+  }
+
+  """
+  A failing project fails its own check and every batch it is in, and a batch
+  reports each failing project.
+  """
+  lintFailureCheck(ws: Workspace!): Void @check {
+    let projects = ruff.projects(ws.withWorkdir("."))
+    let own = failure(projects.get(key: fixture("failing")).lint(ws))
+    assert(
+      own.contains(fixture("failing") + ": ruff check failed (exit 1)") and own.contains("F821"),
+      "the failing project's error did not name it and Ruff's findings: " + own,
+    )
+
+    let batch = failure(
+      projects.subset(keys: [fixture("clean"), fixture("failing")]).batch.lint(ws),
+    )
+    assert(batch.contains(fixture("failing")), "the batch did not name the failing project: " + batch)
+    assert(batch.contains(fixture("clean") + ":") == false, "the batch blamed the clean project: " + batch)
+
+    let both = failure(
+      projects.subset(keys: [fixture("failing"), fixture("parent/nested")]).batch.lint(ws),
+    )
+    assert(
+      both.contains(fixture("failing")) and both.contains(fixture("parent/nested")),
+      "the batch did not report every failure: " + both,
+    )
+    null
+  }
+
+  """
+  A project leaves its nested projects to their own check: parent passes
+  although the project nested in it fails, and the nested project is linted
+  with its own config only.
+  """
+  nestedCheck(ws: Workspace!): Void @check {
+    let projects = ruff.projects(ws.withWorkdir("."))
+    run(projects.get(key: fixture("parent")).lint(ws))
+    let nested = failure(projects.get(key: fixture("parent/nested")).lint(ws))
+    assert(
+      nested.contains("E741") and nested.contains("F401") == false,
+      "the nested project was not linted with its own config: " + nested,
+    )
+    null
+  }
+
+  """
+  formatCheck fails on unformatted code, and format returns Ruff's
+  formatting, rooted at the caller's location.
+  """
+  formatCheck(ws: Workspace!): Void @check {
+    let root = ws.withWorkdir(".")
+    let unformatted = ruff.projects(root).get(key: fixture("unformatted"))
+    let own = failure(unformatted.formatCheck(ws))
+    assert(
+      own.contains(fixture("unformatted") + ": ruff format --check failed (exit 1)")
+        and own.contains("app.py"),
+      "the unformatted project's error did not name it and the file: " + own,
+    )
+
+    let formatted = unformatted.format(root)
+    assert(
+      same(formatted.modifiedPaths, [fixture("unformatted/app.py")]),
+      "format from the root changed: " + formatted.modifiedPaths.join(", "),
+    )
+    assert(
+      formatted.after.file(fixture("unformatted/app.py")).contents == "x = {\"a\": 1}\n",
+      "format did not apply Ruff's style",
+    )
+
+    let inside = unformatted.format(root.withWorkdir(fixture("unformatted")))
+    assert(
+      same(inside.modifiedPaths, ["app.py"]),
+      "format from the project changed: " + inside.modifiedPaths.join(", "),
+    )
+
+    let clean = ruff.projects(root).get(key: fixture("clean"))
+    run(clean.formatCheck(ws))
+    assert(clean.format(root).isEmpty, "format changed a formatted project")
+    null
+  }
+
+  """
+  fix returns Ruff's fixes, rooted at the caller's location, even when
+  problems it cannot fix remain.
+  """
+  fixCheck(ws: Workspace!): Void @check {
+    let root = ws.withWorkdir(".")
+    let failing = ruff.projects(root).get(key: fixture("failing"))
+
+    let fixed = failing.fix(root)
+    assert(
+      same(fixed.modifiedPaths, [fixture("failing/app.py")]),
+      "fix from the root changed: " + fixed.modifiedPaths.join(", "),
+    )
+    let after = fixed.after.file(fixture("failing/app.py")).contents
+    assert(
+      after.contains("import os") == false and after.contains("undefined_name"),
+      "fix did not remove the unused imports, or removed more: " + after,
+    )
+
+    let inside = failing.fix(root.withWorkdir(fixture("failing")))
+    assert(
+      same(inside.modifiedPaths, ["app.py"]),
+      "fix from the project changed: " + inside.modifiedPaths.join(", "),
+    )
+
+    assert(ruff.projects(root).get(key: fixture("clean")).fix(root).isEmpty, "fix changed a clean project")
+    null
+  }
+
+  """
+  A project's required-version picks the Ruff that runs, and the version
+  setting overrides it: Ruff itself then refuses the mismatch.
+  """
+  versionCheck(ws: Workspace!): Void @check {
+    let root = ws.withWorkdir(".")
+    run(ruff.projects(root).get(key: fixture("pinned")).lint(ws))
+    let forced = failure(
+      ruff(version: "0.16.10").projects(root).get(key: fixture("pinned")).lint(ws),
+    )
+    assert(
+      forced.contains("ruff check failed (exit 2)") and forced.contains("0.15.0"),
+      "the version setting did not override required-version: " + forced,
+    )
+    null
+  }
+
+  """
+  An image without uv fails every check with a message that says what to
+  change, instead of a bare "not found".
+  """
+  missingUvCheck(ws: Workspace!): Void @check {
+    let root = ws.withWorkdir(".")
+    let missing = failure(
+      ruff(baseImageAddress: "python:3.13-alpine").projects(root).get(key: fixture("clean")).lint(ws),
+    )
+    assert(
+      missing.contains("uv is not installed in the base image") and missing.contains("baseImageAddress"),
+      "an image without uv did not fail clearly: " + missing,
+    )
+    null
+  }
+
+  """
+  The environment setting reaches Ruff.
+  """
+  environmentCheck(ws: Workspace!): Void @check {
+    let root = ws.withWorkdir(".")
+    let json = failure(
+      ruff(environment: ["RUFF_OUTPUT_FORMAT=json"]).projects(root).get(key: fixture("failing")).lint(ws),
+    )
+    assert(json.contains("\"code\": \"F821\""), "RUFF_OUTPUT_FORMAT did not reach Ruff: " + json)
+    null
+  }
+}
