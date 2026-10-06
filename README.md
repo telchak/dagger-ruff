@@ -11,7 +11,7 @@ Requires Dagger v1.0.0-beta.15 or later.
 ## Install
 
 ```sh
-dagger install github.com/prairialab/dagger-ruff
+dagger install github.com/telchak/dagger-ruff
 ```
 
 ## Projects
@@ -180,7 +180,7 @@ Set these in your workspace `dagger.toml`:
 
 ```toml
 [modules.ruff]
-source = "github.com/prairialab/dagger-ruff"
+source = "github.com/telchak/dagger-ruff"
 settings.baseImageAddress = "astral/uv:python3.12-alpine"  # default: astral/uv:python3.13-alpine; any image with uv
 settings.version = "0.16.10"                              # default: "" (required-version, else latest)
 settings.environment = ["RUFF_OUTPUT_FORMAT=full"]        # default: []; KEY=VALUE for Ruff
