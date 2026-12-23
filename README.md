@@ -6,7 +6,7 @@ using each project's own Ruff configuration and version.
 
 ## Requirements
 
-Requires Dagger v1.0.0-beta.15 or later.
+Requires Dagger v1.0.0 or later.
 
 ## Install
 

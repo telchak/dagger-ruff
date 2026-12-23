@@ -41,7 +41,7 @@ type E2e {
       run(check)
       "unexpected success"
     } rescue {
-      err: Error => err.message
+      err: Error! => err.message
     }
   }
 
@@ -64,13 +64,13 @@ type E2e {
     let ws = git(repo).head.tree.asWorkspace
     let projects = ruff.projects(ws)
     assert(same(projects.keys, ["pytest_otel"]), "pytest projects: " + projects.keys.join(", "))
-    let lint = failure(projects.batch.lint(ws))
+    let lint = failure(projects.lint(ws))
     assert(
       lint == "unexpected success" or lint.contains("ruff check failed (exit 1)"),
       "linting pytest_otel did not run to a verdict: " + lint,
     )
     let result = projects.get(key: "pytest_otel").format(ws).after.asWorkspace
-    run(ruff.projects(result).batch.formatCheck(result))
+    run(ruff.projects(result).formatCheck(result))
   }
 
   """
@@ -107,7 +107,7 @@ type E2e {
     let lib = root.withWorkdir(fixture("parent/lib"))
     let inside = ruff.projects(lib).keys
     assert(same(inside, [fixture("parent")]), "discovery inside a project: " + inside.join(", "))
-    run(ruff.projects(lib).batch.lint(lib))
+    run(ruff.projects(lib).lint(lib))
 
     # Inside a directory the parent excludes, which holds a config of its own,
     # that config is no project, and the enclosing parent is selected.
@@ -117,7 +117,7 @@ type E2e {
       same(excludedHere, [fixture("parent")]),
       "discovery inside an excluded directory: " + excludedHere.join(", "),
     )
-    run(ruff.projects(excluded).batch.lint(excluded))
+    run(ruff.projects(excluded).lint(excluded))
 
     # Configs Ruff never reaches, in a virtualenv or node_modules, are not
     # projects.
@@ -145,7 +145,7 @@ type E2e {
     let outside = {
       subset.get(key: fixture("failing")).path
     } rescue {
-      err: Error => "rejected: " + err.message
+      err: Error! => "rejected: " + err.message
     }
     assert(outside.hasPrefix("rejected: "), "get found a key outside the subset")
     null
@@ -158,8 +158,8 @@ type E2e {
   batchCheck(ws: Workspace!): Void @check {
     let projects = ruff.projects(ws.withWorkdir("."))
     let clean = projects.subset(keys: [fixture("clean"), fixture("dotted"), fixture("parent")])
-    run(clean.batch.lint(ws))
-    run(clean.batch.formatCheck(ws))
+    run(clean.lint(ws))
+    run(clean.formatCheck(ws))
     null
   }
 
@@ -176,13 +176,13 @@ type E2e {
     )
 
     let batch = failure(
-      projects.subset(keys: [fixture("clean"), fixture("failing")]).batch.lint(ws),
+      projects.subset(keys: [fixture("clean"), fixture("failing")]).lint(ws),
     )
     assert(batch.contains(fixture("failing")), "the batch did not name the failing project: " + batch)
     assert(batch.contains(fixture("clean") + ":") == false, "the batch blamed the clean project: " + batch)
 
     let both = failure(
-      projects.subset(keys: [fixture("failing"), fixture("parent/nested")]).batch.lint(ws),
+      projects.subset(keys: [fixture("failing"), fixture("parent/nested")]).lint(ws),
     )
     assert(
       both.contains(fixture("failing")) and both.contains(fixture("parent/nested")),
